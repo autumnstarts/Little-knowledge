@@ -261,9 +261,9 @@ var FEAT={audio:true,quests:true,reels:true};
 var SEC_OPEN={storage:true,lock:false,backup:false,trash:false,hdr:false,bg:false,photos:false};
 var openTrashId=null;
 
-/* GOOGLE DRIVE STORAGE (LOCAL DEFAULT -> SWITCH IN SETTINGS) */
+/* GOOGLE DRIVE STORAGE (LOCAL DEFAULT -> SWITCH IN SETTINGS, VISIBLE IN MY DRIVE VIA drive.file) */
 var GDRIVE_CLIENT_ID="430138920532-fpp9clig2f0heg2khtb2jfi94s79lrf5.apps.googleusercontent.com";
-var GDRIVE_SCOPE="https://www.googleapis.com/auth/drive.appdata";
+var GDRIVE_SCOPE="https://www.googleapis.com/auth/drive.file";
 var STORAGE_MODE=localStorage.getItem("sqj2_storage_mode")||"local";
 var gdToken=null,gdFileId=null,gdTokenClient=null,gdSyncTimer=null,gdSyncState="idle";
 
@@ -306,6 +306,7 @@ function setStorageModeLocal(){
   STORAGE_MODE="local";
   try{localStorage.setItem("sqj2_storage_mode","local")}catch(e){}
   gdToken=null;
+  gdFileId=null;
   clearTimeout(gdSyncTimer);
   render();
   status("Using browser storage on this device ✓");
@@ -338,14 +339,14 @@ function gdFetch(url,opts){
 function getOrCreateGdFileId(){
   if(gdFileId)return Promise.resolve(gdFileId);
   var q=encodeURIComponent("name='oneline-data.json' and trashed=false");
-  return gdFetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q="+q+"&fields=files(id)")
+  return gdFetch("https://www.googleapis.com/drive/v3/files?q="+q+"&fields=files(id)")
     .then(function(r){return r.json()})
     .then(function(d){
       if(d.files&&d.files.length){gdFileId=d.files[0].id;return gdFileId}
       return gdFetch("https://www.googleapis.com/drive/v3/files",{
         method:"POST",
         headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({name:"oneline-data.json",parents:["appDataFolder"],mimeType:"application/json"})
+        body:JSON.stringify({name:"oneline-data.json",mimeType:"application/json"})
       }).then(function(r){return r.json()}).then(function(c){gdFileId=c.id;return gdFileId});
     });
 }
@@ -850,7 +851,7 @@ function render(){
   nav();
   var v=document.getElementById("v"),h="",tp=pu(BG.ticket);
   if(tab==="today"){var s=streak(),isT=cur===TK,isRecNow=(noteRec&&noteRec.state==="recording")||sttActive;
-    var saveHint=isGDriveActive()?(gdToken?"Synced to Google Drive.":"Local + Google Drive (reconnect in Settings)."):"Saved on this device only.";
+    var saveHint=isGDriveActive()?(gdToken?"Synced to Google Drive (oneline-data.json).":"Local + Google Drive (reconnect in Settings)."):"Saved on this device only.";
     h='<div class="card ticket">'+hdr(tp,'<span class="chip">'+ICO.sun+(isT?"Today":sd(cur))+'</span><span class="chip">'+ICO.star+(s?s+(s===1?" day":" days")+" in a row":"Start your streak")+'</span>')
      +'<div class="lbl">'+(editIdx!==null?"Edit entry":"One good thing happened today")+'</div>'
      +'<div class="sm">'+(editIdx!==null?"Update this entry below, or cancel to add a new one.":"Pick a day, write it down, and save. Add as many as you want.")+'</div>'
@@ -1054,10 +1055,10 @@ function accSectionHtml(key,title,innerHtml){
 function storageSectionHtml(){
   var body='<div class="sm">Current: <b>'+esc(storageLabel())+'</b></div>';
   if(!isGDriveActive()){
-    body+='<div class="note" style="margin-bottom:12px">Entries stay in your browser on this device first. Switch to Google Drive to sign in and save your journal JSON to your Google Drive.</div>'
+    body+='<div class="note" style="margin-bottom:12px">Entries stay in your browser on this device first. Switch to Google Drive to sign in and save <b>oneline-data.json</b> directly in your Google Drive.</div>'
       +'<div class="row"><button type="button" class="b p" onclick="enableGoogleDriveMode()">Connect &amp; use Google Drive</button></div>';
   }else{
-    body+='<div class="note" style="margin-bottom:12px">'+(gdToken?"Signed in — entries, quests, and settings sync to your hidden app folder in Google Drive.":"Session token expired — tap Reconnect to sync changes.")+'</div>'
+    body+='<div class="note" style="margin-bottom:12px">'+(gdToken?"Signed in — entries, quests, and settings sync to <b>oneline-data.json</b> in your Google Drive.":"Session token expired — tap Reconnect to sync changes.")+'</div>'
       +'<div class="row" style="margin-bottom:8px">'
       +(!gdToken?'<button type="button" class="b p" onclick="requestGdToken(\'\',function(ok){if(ok)gdPullOrPushInitial()})">Reconnect Google Drive</button>':'<button type="button" class="b p" onclick="gdPushNow()">Sync now</button>')
       +'<button type="button" class="b" onclick="gdPullNow()">Pull from Drive</button>'
