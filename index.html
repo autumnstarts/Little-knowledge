@@ -7,6 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Caveat:wght@700&display=swap">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 <style>
 :root{
   --ink:#fff;
@@ -257,8 +258,191 @@ var S={},TRASH=[],custom=[],DB=null,P="",mode="device",editIdx=null,draft="",dra
 var inlineEdit=null;
 var expandedItems={};
 var FEAT={audio:true,quests:true,reels:true};
-var SEC_OPEN={lock:false,backup:false,trash:false,hdr:false,bg:false,photos:false};
+var SEC_OPEN={storage:true,lock:false,backup:false,trash:false,hdr:false,bg:false,photos:false};
 var openTrashId=null;
+
+/* GOOGLE DRIVE STORAGE (LOCAL DEFAULT -> SWITCH IN SETTINGS) */
+var GDRIVE_CLIENT_ID="430138920532-fpp9clig2f0heg2khtb2jfi94s79lrf5.apps.googleusercontent.com";
+var GDRIVE_SCOPE="https://www.googleapis.com/auth/drive.appdata";
+var STORAGE_MODE=localStorage.getItem("sqj2_storage_mode")||"local";
+var gdToken=null,gdFileId=null,gdTokenClient=null,gdSyncTimer=null,gdSyncState="idle";
+
+function isGDriveActive(){return STORAGE_MODE==="gdrive"}
+function storageLabel(){return isGDriveActive()?(gdToken?"Google Drive (Connected)":"Google Drive (Reconnect needed)"):"Browser (Local)"}
+
+function initGdTokenClient(onDone){
+  if(!window.google||!google.accounts||!google.accounts.oauth2)return null;
+  return google.accounts.oauth2.initTokenClient({
+    client_id:GDRIVE_CLIENT_ID,
+    scope:GDRIVE_SCOPE,
+    callback:function(resp){
+      if(resp&&resp.access_token){
+        gdToken=resp.access_token;
+        gdSyncState="connected";
+        render();
+        if(onDone)onDone(true);
+        else gdPullOrPushInitial();
+      }else{
+        gdSyncState="idle";
+        render();
+        status("Google Drive sign-in cancelled");
+        if(onDone)onDone(false);
+      }
+    }
+  });
+}
+
+function requestGdToken(promptType,onDone){
+  gdTokenClient=initGdTokenClient(onDone);
+  if(!gdTokenClient){
+    status("Google sign-in loading — tap again in a second");
+    if(onDone)onDone(false);
+    return;
+  }
+  gdTokenClient.requestAccessToken({prompt:promptType||""});
+}
+
+function setStorageModeLocal(){
+  STORAGE_MODE="local";
+  try{localStorage.setItem("sqj2_storage_mode","local")}catch(e){}
+  gdToken=null;
+  clearTimeout(gdSyncTimer);
+  render();
+  status("Using browser storage on this device ✓");
+}
+
+function enableGoogleDriveMode(){
+  STORAGE_MODE="gdrive";
+  try{localStorage.setItem("sqj2_storage_mode","gdrive")}catch(e){}
+  render();
+  requestGdToken("consent",function(ok){
+    if(ok)gdPullOrPushInitial();
+  });
+}
+
+function gdFetch(url,opts){
+  if(!gdToken)return Promise.reject(new Error("NO_TOKEN"));
+  opts=opts||{};
+  opts.headers=Object.assign({Authorization:"Bearer "+gdToken},opts.headers||{});
+  return fetch(url,opts).then(function(r){
+    if(r.status===401){
+      gdToken=null;
+      render();
+      throw new Error("TOKEN_EXPIRED");
+    }
+    if(!r.ok)throw new Error("DRIVE_HTTP_"+r.status);
+    return r;
+  });
+}
+
+function getOrCreateGdFileId(){
+  if(gdFileId)return Promise.resolve(gdFileId);
+  var q=encodeURIComponent("name='oneline-data.json' and trashed=false");
+  return gdFetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q="+q+"&fields=files(id)")
+    .then(function(r){return r.json()})
+    .then(function(d){
+      if(d.files&&d.files.length){gdFileId=d.files[0].id;return gdFileId}
+      return gdFetch("https://www.googleapis.com/drive/v3/files",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({name:"oneline-data.json",parents:["appDataFolder"],mimeType:"application/json"})
+      }).then(function(r){return r.json()}).then(function(c){gdFileId=c.id;return gdFileId});
+    });
+}
+
+function buildGdSnapshot(){
+  return JSON.stringify({
+    app:"oneline",
+    version:3,
+    updatedAt:new Date().toISOString(),
+    S:S,
+    custom:custom,
+    QD:QD,
+    QC:QC,
+    FEAT:FEAT,
+    BG:{photos:BG.photos,ticket:BG.ticket,page:BG.page},
+    TRASH:TRASH.filter(function(x){return x.kind!=="audio"&&x.kind!=="video"})
+  });
+}
+
+function applyRemoteGdData(remote){
+  if(!remote||typeof remote!=="object")return;
+  if(remote.S){S=remote.S;normAll()}
+  if(Array.isArray(remote.custom))custom=remote.custom;
+  if(Array.isArray(remote.QD))QD=remote.QD;
+  if(remote.QC!==undefined)QC=remote.QC;
+  if(remote.FEAT){FEAT.audio=remote.FEAT.audio!==false;FEAT.quests=remote.FEAT.quests!==false;FEAT.reels=remote.FEAT.reels!==false;featSave()}
+  if(remote.BG&&Array.isArray(remote.BG.photos)){BG=Object.assign(BG,remote.BG);bgLocal();applyBg()}
+  if(Array.isArray(remote.TRASH))TRASH=remote.TRASH;
+  lsSave();
+  render();
+}
+
+function gdPushNow(){
+  if(!isGDriveActive())return Promise.resolve();
+  if(!gdToken){status("Saved on device — reconnect Google Drive in Settings");return Promise.resolve()}
+  gdSyncState="syncing";
+  return getOrCreateGdFileId().then(function(id){
+    return gdFetch("https://www.googleapis.com/upload/drive/v3/files/"+id+"?uploadType=media",{
+      method:"PATCH",
+      headers:{"Content-Type":"application/json"},
+      body:buildGdSnapshot()
+    });
+  }).then(function(){
+    gdSyncState="synced";
+    status("Saved to Google Drive ✓");
+  }).catch(function(err){
+    gdSyncState="error";
+    if(err&&err.message==="TOKEN_EXPIRED")status("Session expired — tap Reconnect in Settings");
+    else status("Saved on device (Drive sync pending)");
+  });
+}
+
+function scheduleGdSync(){
+  if(!isGDriveActive())return;
+  clearTimeout(gdSyncTimer);
+  gdSyncTimer=setTimeout(gdPushNow,450);
+}
+
+function gdPullOrPushInitial(){
+  status("Checking Google Drive…");
+  return getOrCreateGdFileId().then(function(id){
+    return gdFetch("https://www.googleapis.com/drive/v3/files/"+id+"?alt=media").then(function(r){return r.text()});
+  }).then(function(txt){
+    var remote=null;
+    if(txt&&txt.trim()){try{remote=JSON.parse(txt)}catch(e){remote=null}}
+    var localHasData=Object.keys(S).length>0||(QD&&QD.length>0)||(custom&&custom.length>0);
+    var remoteHasData=remote&&remote.S&&(Object.keys(remote.S).length>0||(remote.QD&&remote.QD.length>0)||(remote.custom&&remote.custom.length>0));
+    if(!localHasData&&remoteHasData){
+      applyRemoteGdData(remote);
+      status("Loaded entries from Google Drive ✓");
+      return;
+    }
+    return gdPushNow();
+  }).catch(function(err){
+    if(err&&err.message==="TOKEN_EXPIRED")status("Session expired — tap Reconnect in Settings");
+    else status("Connected to Google Drive");
+  });
+}
+
+function gdPullNow(){
+  if(!isGDriveActive())return;
+  var run=function(){
+    status("Downloading from Google Drive…");
+    getOrCreateGdFileId().then(function(id){
+      return gdFetch("https://www.googleapis.com/drive/v3/files/"+id+"?alt=media").then(function(r){return r.text()});
+    }).then(function(txt){
+      if(!txt||!txt.trim()){status("No cloud backup file yet");return}
+      applyRemoteGdData(JSON.parse(txt));
+      status("Pulled latest data from Google Drive ✓");
+    }).catch(function(err){
+      if(err&&err.message==="TOKEN_EXPIRED")status("Session expired — tap Reconnect in Settings");
+      else status("Couldn’t pull from Google Drive");
+    });
+  };
+  if(!gdToken)requestGdToken("",function(ok){if(ok)run()});
+  else run();
+}
 
 function toggleTrashOrb(id){
   openTrashId=(openTrashId===id)?null:id;
@@ -277,6 +461,7 @@ function toggleFeat(k){
   featSave();
   if(!FEAT[k]&&tab===k){stopRec(true);freeUrls();freeAudUrls();tab="today"}
   render();
+  scheduleGdSync();
 }
 
 function K(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
@@ -357,9 +542,17 @@ function lsSave(){
 }
 function clean(o){return JSON.parse(JSON.stringify(o))}
 function status(m){var o=document.getElementById("ok");if(o)o.textContent=m}
-function persist(k){lsSave();if(!DB){status("Saved on this device ✓");return}
+function persist(k){
+  lsSave();
+  if(isGDriveActive()){
+    scheduleGdSync();
+    status(gdToken?"Saved & syncing to Google Drive…":"Saved on device (reconnect Drive in Settings)");
+    return;
+  }
+  if(!DB){status("Saved on this device ✓");return}
   var p=k===null?DB.doc(P+"/custom").set({list:custom}):DB.doc(P+"/e-"+k).set(clean(S[k]));
-  p.then(function(){status("Saved to your account ✓")},function(){status("Saved on this device only")})}
+  p.then(function(){status("Saved to your account ✓")},function(){status("Saved on this device only")})
+}
 function keepDraft(){var g=document.getElementById("good");if(g)draft=g.value}
 function streak(){var n=0,d=new Date();if(!has(S[K(d)]))d.setDate(d.getDate()-1);while(has(S[K(d)])){n++;d.setDate(d.getDate()-1)}return n}
 
@@ -657,6 +850,7 @@ function render(){
   nav();
   var v=document.getElementById("v"),h="",tp=pu(BG.ticket);
   if(tab==="today"){var s=streak(),isT=cur===TK,isRecNow=(noteRec&&noteRec.state==="recording")||sttActive;
+    var saveHint=isGDriveActive()?(gdToken?"Synced to Google Drive.":"Local + Google Drive (reconnect in Settings)."):"Saved on this device only.";
     h='<div class="card ticket">'+hdr(tp,'<span class="chip">'+ICO.sun+(isT?"Today":sd(cur))+'</span><span class="chip">'+ICO.star+(s?s+(s===1?" day":" days")+" in a row":"Start your streak")+'</span>')
      +'<div class="lbl">'+(editIdx!==null?"Edit entry":"One good thing happened today")+'</div>'
      +'<div class="sm">'+(editIdx!==null?"Update this entry below, or cancel to add a new one.":"Pick a day, write it down, and save. Add as many as you want.")+'</div>'
@@ -671,7 +865,7 @@ function render(){
      +'</div>':'')
      +'<textarea id="good" placeholder="Even something tiny counts…">'+esc(draft)+'</textarea>'
      +(editIdx!==null?'<div style="margin-bottom:8px"><button class="b" style="padding:6px 14px;font-size:13px" onclick="cancelEdit()">Cancel edit</button></div>':'')
-     +'<div class="note"><span id="mic-live-st" class="saved" style="color:#ffd875;margin-right:6px">'+esc(noteRecStatus||"")+'</span><span id="ok" class="saved"></span> '+(DB?"Saved to your account.":"Saved on this device only.")+'</div>'
+     +'<div class="note"><span id="mic-live-st" class="saved" style="color:#ffd875;margin-right:6px">'+esc(noteRecStatus||"")+'</span><span id="ok" class="saved"></span> '+saveHint+'</div>'
      +'<button class="b p hang" onclick="sv()">'+(editIdx!==null?"Update":"Save")+'</button></div>';
   }
   else if(tab==="past"){
@@ -844,6 +1038,7 @@ function permDelTrash(id){
       if(openTrashId===id)openTrashId=null;
       lsSave();
       render();
+      scheduleGdSync();
     }
   );
 }
@@ -854,6 +1049,23 @@ function accSectionHtml(key,title,innerHtml){
     +'<button type="button" class="acc-head'+(isOpen?" open":"")+'" onclick="toggleSec(\''+key+'\')"><span>'+title+'</span><span class="chev">▾</span></button>'
     +(isOpen?'<div class="acc-body">'+innerHtml+'</div>':'')
     +'</div>';
+}
+
+function storageSectionHtml(){
+  var body='<div class="sm">Current: <b>'+esc(storageLabel())+'</b></div>';
+  if(!isGDriveActive()){
+    body+='<div class="note" style="margin-bottom:12px">Entries stay in your browser on this device first. Switch to Google Drive to sign in and save your journal JSON to your Google Drive.</div>'
+      +'<div class="row"><button type="button" class="b p" onclick="enableGoogleDriveMode()">Connect &amp; use Google Drive</button></div>';
+  }else{
+    body+='<div class="note" style="margin-bottom:12px">'+(gdToken?"Signed in — entries, quests, and settings sync to your hidden app folder in Google Drive.":"Session token expired — tap Reconnect to sync changes.")+'</div>'
+      +'<div class="row" style="margin-bottom:8px">'
+      +(!gdToken?'<button type="button" class="b p" onclick="requestGdToken(\'\',function(ok){if(ok)gdPullOrPushInitial()})">Reconnect Google Drive</button>':'<button type="button" class="b p" onclick="gdPushNow()">Sync now</button>')
+      +'<button type="button" class="b" onclick="gdPullNow()">Pull from Drive</button>'
+      +'<button type="button" class="b" onclick="setStorageModeLocal()">Use browser only</button>'
+      +'</div>';
+  }
+  body+='<div class="note" style="margin-top:8px"><span id="ok" class="saved"></span></div>';
+  return accSectionHtml("storage","Data storage",body);
 }
 
 function trashSectionHtml(){
@@ -1007,6 +1219,7 @@ function handleRestoreFile(inp,replaceMode){
         if(data.LK&&data.LK.h){LK=data.LK;try{localStorage.setItem("sqj2lock",JSON.stringify(LK))}catch(e){}}
         lsSave();
         render();
+        scheduleGdSync();
         status((replaceMode?"Restored (replaced) ✓":"Restored (merged) ✓"));
       };
       if(replaceMode){
@@ -1043,18 +1256,18 @@ function pu(id){for(var i=0;i<BG.photos.length;i++)if(BG.photos[i].id===id)retur
 function bgGet(){try{var o=JSON.parse(localStorage.getItem("sqj2bg")||"null");if(o){BG.photos=o.photos||[];BG.ticket=o.ticket||null;BG.page=o.page||null}}catch(e){}}
 function bgLocal(){try{localStorage.setItem("sqj2bg",JSON.stringify(BG))}catch(e){status("Couldn’t keep that photo on this device")}}
 function applyBg(){var u=pu(BG.page),b=document.getElementById("bgp");if(!b)return;b.style.backgroundImage=u?"url("+u+")":"";var sv=b.firstChild;if(sv&&sv.style)sv.style.display=u?"none":""}
-function setBg(w,id){BG[w]=id||null;bgLocal();if(DB)DB.doc(P+"/settings").set({ticket:BG.ticket||"",page:BG.page||""}).catch(function(){});applyBg();render()}
-function delPh(id){BG.photos=BG.photos.filter(function(p){return p.id!==id});if(BG.ticket===id)BG.ticket=null;if(BG.page===id)BG.page=null;bgLocal();if(DB){DB.doc(P+"/ph-"+id).delete().catch(function(){});DB.doc(P+"/settings").set({ticket:BG.ticket||"",page:BG.page||""}).catch(function(){})}applyBg();render()}
+function setBg(w,id){BG[w]=id||null;bgLocal();scheduleGdSync();if(DB)DB.doc(P+"/settings").set({ticket:BG.ticket||"",page:BG.page||""}).catch(function(){});applyBg();render()}
+function delPh(id){BG.photos=BG.photos.filter(function(p){return p.id!==id});if(BG.ticket===id)BG.ticket=null;if(BG.page===id)BG.page=null;bgLocal();scheduleGdSync();if(DB){DB.doc(P+"/ph-"+id).delete().catch(function(){});DB.doc(P+"/settings").set({ticket:BG.ticket||"",page:BG.page||""}).catch(function(){})}applyBg();render()}
 function loadImg(f){return new Promise(function(res,rej){var r=new FileReader();r.onload=function(){var im=new Image();im.onload=function(){res(im)};im.onerror=rej;im.src=r.result};r.onerror=rej;r.readAsDataURL(f)})}
 function shrink(im,max,q){var sc=Math.min(1,max/Math.max(im.width,im.height)),c=document.createElement("canvas");c.width=Math.max(1,Math.round(im.width*sc));c.height=Math.max(1,Math.round(im.height*sc));c.getContext("2d").drawImage(im,0,0,c.width,c.height);return c.toDataURL("image/jpeg",q)}
-function addPh(inp){var fs=[].slice.call(inp.files||[]);inp.value="";(function next(){var f=fs.shift();if(!f){bgLocal();render();return}if(BG.photos.length>=6){bgLocal();render();status("Limit reached: 6 photos");return}
+function addPh(inp){var fs=[].slice.call(inp.files||[]);inp.value="";(function next(){var f=fs.shift();if(!f){bgLocal();scheduleGdSync();render();return}if(BG.photos.length>=6){bgLocal();scheduleGdSync();render();status("Limit reached: 6 photos");return}
  loadImg(f).then(function(im){var d=shrink(im,1000,.72);if(d.length>170000)d=shrink(im,800,.6);if(d.length>170000)d=shrink(im,640,.5);var p={id:Date.now().toString(36)+Math.random().toString(36).slice(2,5),d:d,t:shrink(im,180,.6)};BG.photos.push(p);if(DB)DB.doc(P+"/ph-"+p.id).set({d:p.d,t:p.t}).catch(function(){})}).catch(function(){}).then(next)})()}
 function thumbs(w){var c=BG[w]||"",h='<div class="grid"><div class="th'+(!c?" on":"")+'" onclick="setBg(\''+w+'\',\'\')">None</div>';BG.photos.forEach(function(p){h+='<div class="th'+(c===p.id?" on":"")+'" onclick="setBg(\''+w+'\',\''+p.id+'\')"><img src="'+p.t+'" alt=""></div>'});return h+"</div>"}
 
 function remainingThreeBox(){
   var phBody='<div class="grid">';
   BG.photos.forEach(function(p){phBody+='<div class="th"><img src="'+p.t+'" alt=""><button class="x" onclick="delPh(\''+p.id+'\')">✕</button></div>'});
-  phBody+='</div><label class="addb">+ Add photos<input type="file" accept="image/*" multiple hidden onchange="addPh(this)"></label> <span id="ok" class="saved"></span><div class="note">Photos are shrunk to save space and kept '+(DB?"on your device and in your account.":"on this device only.")+'</div>';
+  phBody+='</div><label class="addb">+ Add photos<input type="file" accept="image/*" multiple hidden onchange="addPh(this)"></label> <span id="ok" class="saved"></span><div class="note">Photos are shrunk to save space and kept '+(isGDriveActive()?"on your device and synced to Google Drive.":(DB?"on your device and in your account.":"on this device only."))+'</div>';
   return '<div class="card">'
     +accSectionHtml("hdr","Card header photo",thumbs("ticket"))
     +accSectionHtml("bg","Page background",thumbs("page"))
@@ -1062,7 +1275,7 @@ function remainingThreeBox(){
     +'</div>';
 }
 
-/* FEATURES AND TABS (UNCHANGED) */
+/* FEATURES AND TABS */
 function featuresCard(){
   return '<div class="card"><div class="lbl">Features & tabs</div>'
     +'<div class="tog-row"><div class="tog-info"><b>Audio notes</b><span>Record or save voice clips</span></div><button type="button" class="sw'+(FEAT.audio?" on":"")+'" aria-label="Toggle Audio notes" onclick="toggleFeat(\'audio\')"></button></div>'
@@ -1281,6 +1494,7 @@ function lockSectionHtml(){
 
 function firstThreeBox(){
   return '<div class="card">'
+    +storageSectionHtml()
     +lockSectionHtml()
     +backupSectionHtml()
     +trashSectionHtml()
@@ -1538,7 +1752,7 @@ function delV(b,j){if(!b.dataset.s){b.dataset.s="1";b.textContent="Tap again to 
  }).catch(function(){delete MEDIA_TRASH[tid];b.textContent="Couldn’t delete"})}
 
 var QD=[],QC=null,YR=new Date().getFullYear(),QALL=false;
-function qSave(){lsSave();if(DB)DB.doc(P+"/quests").set({list:QD,cur:QC||""}).catch(function(){})}
+function qSave(){lsSave();scheduleGdSync();if(DB)DB.doc(P+"/quests").set({list:QD,cur:QC||""}).catch(function(){})}
 function weekOf(k){var p=k.split("-"),d=new Date(+p[0],+p[1]-1,+p[2]),j=new Date(+p[0],0,1);return Math.floor((d-j)/864e5/7)}
 function qStats(y){var m=[0,0,0,0,0,0,0,0,0,0,0,0],wk={},n=0;QD.forEach(function(r){if(r.k.slice(0,4)!==String(y))return;m[+r.k.slice(5,7)-1]++;n++;wk[weekOf(r.k)]=1});var am=0;m.forEach(function(x){if(x>0)am++});return {m:m,n:n,w:Object.keys(wk).length,am:am}}
 function chart(m,y){var now=new Date(),isCur=now.getFullYear()===y,cm=isCur?now.getMonth():11,tot=0,c=[],i;for(i=0;i<12;i++){tot+=m[i];c.push(tot)}
